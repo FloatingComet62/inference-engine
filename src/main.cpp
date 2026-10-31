@@ -7,6 +7,7 @@
 //   tinyllama ppl --text FILE     perplexity + top-1 predictions (quality check);
 //                                 with --ref-model also KL divergence and top-1 agreement
 //   tinyllama quantize --out F    write a Q4 (or --wtype q8) copy of an fp32 model
+//   tinyllama tune                time thread counts / prefill chunk, write tune.json
 #include "kv_cache.hpp"
 #include "model.hpp"
 #include "threadpool.hpp"
@@ -66,7 +67,7 @@ struct Args {
 
 [[noreturn]] void usage(int code) {
     std::fprintf(stderr,
-        "usage: tinyllama <run|chat|bench|tokenize|ppl|quantize> [options]\n"
+        "usage: tinyllama <run|chat|bench|tokenize|ppl|quantize|tune> [options]\n"
         "  --model PATH        weights file   (default models/tinyllama-f32.bin)\n"
         "  --tokenizer PATH    tokenizer file (default models/tokenizer.bin)\n"
         "  -p, --prompt TEXT   user message\n"
@@ -74,7 +75,8 @@ struct Args {
         "  -n N                max new tokens (default 256)\n"
         "  -t, --temp T        temperature, 0 = greedy (default 0.7; bench forces 0)\n"
         "  --top-p P           nucleus sampling (default 0.9)\n"
-        "  --threads N         worker threads (default: OpenMP default)\n"
+        "  --threads N         worker threads (default: tune.json next to the model if it\n"
+        "                      matches this CPU, else all CPUs)\n"
         "  --seed S            RNG seed\n"
         "  --ignore-eos        always generate exactly N tokens\n"
         "  --text FILE         ppl: text to score\n"
@@ -97,7 +99,7 @@ Args parse(int argc, char** argv) {
     if (argc < 2) usage(1);
     a.mode = argv[1];
     if (a.mode == "-h" || a.mode == "--help") usage(0);
-    if (a.mode != "run" && a.mode != "chat" && a.mode != "bench" && a.mode != "tokenize" && a.mode != "ppl" && a.mode != "quantize") usage(1);
+    if (a.mode != "run" && a.mode != "chat" && a.mode != "bench" && a.mode != "tokenize" && a.mode != "ppl" && a.mode != "quantize" && a.mode != "tune") usage(1);
     for (int i = 2; i < argc; i++) {
         std::string k = argv[i];
         auto val = [&]() -> std::string {
@@ -199,11 +201,162 @@ double peak_rss_mb() {
 
 int threads_in_use() { return tl::Parallel::get().n; }
 
+// ---- auto-tuning (tinyllama tune) ----
+// The profile is a tiny JSON file next to the model, keyed by the CPU model name so a
+// profile copied to another machine is ignored.
+struct Tune { int decode_threads = 0, prefill_threads = 0, prefill_chunk = 32; };
+
+std::string cpu_name() {
+    std::ifstream f("/proc/cpuinfo");
+    for (std::string line; std::getline(f, line);)
+        if (line.rfind("model name", 0) == 0) {
+            const size_t c = line.find(':');
+            return c == std::string::npos ? "" : line.substr(line.find_first_not_of(' ', c + 1));
+        }
+    return "unknown";
+}
+
+std::string tune_path(const std::string& model) {
+    const size_t s = model.rfind('/');
+    return (s == std::string::npos ? std::string(".") : model.substr(0, s)) + "/tune.json";
+}
+
+// Reads tune.json; false if missing or written on a different CPU.
+bool load_tune(const std::string& path, Tune& t) {
+    std::ifstream f(path);
+    if (!f) return false;
+    std::stringstream ss; ss << f.rdbuf();
+    const std::string j = ss.str();
+    auto str = [&](const char* k) {   // "k": "value"
+        size_t p = j.find(std::string("\"") + k + "\"");
+        if (p == std::string::npos || (p = j.find('"', j.find(':', p) + 1)) == std::string::npos) return std::string();
+        return j.substr(p + 1, j.find('"', p + 1) - p - 1);
+    };
+    auto num = [&](const char* k) {   // "k": 123
+        const size_t p = j.find(std::string("\"") + k + "\"");
+        return p == std::string::npos ? 0 : std::atoi(j.c_str() + j.find(':', p) + 1);
+    };
+    if (str("cpu") != cpu_name()) return false;
+    t.decode_threads = num("decode_threads");
+    t.prefill_threads = num("prefill_threads");
+    t.prefill_chunk = num("prefill_chunk");
+    return t.decode_threads > 0 && t.prefill_threads > 0 && t.prefill_chunk > 0;
+}
+
+// Package energy counter in joules (Intel RAPL), or -1 if not readable.
+double energy_j() {
+    std::ifstream f("/sys/class/powercap/intel-rapl:0/energy_uj");
+    long long uj = -1;
+    return f >> uj ? uj / 1e6 : -1;
+}
+
+// Times a 64-token prefill and a 48-token decode with the real model; best of 2 runs.
+// Prefill restarts at position 1 every time so the prefix cache cannot skip it.
+struct Speed { double prefill_tps = 0, decode_tps = 0, decode_j_per_tok = -1; };
+
+Speed measure(tl::Model& model, const std::vector<int>& prompt, int dec, int pre, int chunk, bool pool) {
+    constexpr int DECODE_TOKENS = 48;
+    tl::Parallel::get().init(dec, pool, pre);
+    model.prefill_chunk = chunk;
+    Speed best;
+    for (int rep = 0; rep < 2; rep++) {
+        auto t0 = Clock::now();
+        model.prefill(prompt.data(), (int)prompt.size(), 1);
+        const double pre_ms = ms_since(t0);
+        int pos = 1 + (int)prompt.size(), tok = prompt.back();
+        const double e0 = energy_j();
+        auto t1 = Clock::now();
+        for (int i = 0; i < DECODE_TOKENS; i++) model.forward(tok, pos++);
+        const double dec_ms = ms_since(t1), e1 = energy_j();
+        best.prefill_tps = std::max(best.prefill_tps, prompt.size() / (pre_ms / 1000.0));
+        if (DECODE_TOKENS / (dec_ms / 1000.0) > best.decode_tps) {
+            best.decode_tps = DECODE_TOKENS / (dec_ms / 1000.0);
+            best.decode_j_per_tok = e0 >= 0 && e1 >= e0 ? (e1 - e0) / DECODE_TOKENS : -1;
+        }
+    }
+    return best;
+}
+
+// Coordinate descent over (decode threads, prefill threads, prefill chunk):
+// 1) sweep thread counts (each run times both phases), 2) sweep the chunk at the best
+// prefill threads, 3) re-sweep prefill threads at that chunk. Decode takes the SMALLEST
+// count within 3% of the fastest: past the memory-bandwidth knee more threads only
+// burn power. Prefill (compute-bound) takes the fastest.
+void tune(tl::Model& model, const tl::Tokenizer& tok, const std::string& path, bool pool) {
+    auto t_start = Clock::now();
+    std::string text;
+    for (int i = 0; i < 20; i++) text += "Describe the history of computing in detail. ";
+    std::vector<int> prompt = tok.encode(text, false);
+    prompt.resize(64);
+    model.forward(tl::BOS, 0);   // position 0, so the prefills at 1.. are in order
+
+    const int fast = std::max(1, (int)tl::fast_cpus().size());
+    const int all = std::max(1, (int)std::thread::hardware_concurrency());
+    std::vector<int> cand;
+    for (int t = 2; t < fast; t += 2) cand.push_back(t);
+    cand.push_back(fast);
+    if (all > fast) cand.push_back(all);
+
+    std::fprintf(stderr, "tuning on %s (%d fast CPUs, %d total)\n", cpu_name().c_str(), fast, all);
+    measure(model, prompt, fast, fast, 32, pool);   // warm-up: page in weights, raise clocks
+    std::vector<Speed> sp;
+    double best_dec = 0;
+    for (int t : cand) {
+        sp.push_back(measure(model, prompt, t, t, 32, pool));
+        best_dec = std::max(best_dec, sp.back().decode_tps);
+        std::fprintf(stderr, "  threads %2d: decode %6.2f tok/s", t, sp.back().decode_tps);
+        if (sp.back().decode_j_per_tok >= 0) std::fprintf(stderr, " (%.3f J/tok)", sp.back().decode_j_per_tok);
+        std::fprintf(stderr, ", prefill %7.1f tok/s\n", sp.back().prefill_tps);
+    }
+    Tune best;
+    size_t ipre = 0;
+    for (size_t i = 0; i < cand.size(); i++) {
+        if (!best.decode_threads && sp[i].decode_tps >= 0.97 * best_dec) best.decode_threads = cand[i];
+        if (sp[i].prefill_tps > sp[ipre].prefill_tps) ipre = i;
+    }
+    best.prefill_threads = cand[ipre];
+    double best_pre = sp[ipre].prefill_tps;
+
+    for (int c : {16, 64}) {   // 32 was measured in the thread sweep
+        const double p = measure(model, prompt, best.decode_threads, best.prefill_threads, c, pool).prefill_tps;
+        std::fprintf(stderr, "  prefill chunk %2d: %7.1f tok/s\n", c, p);
+        if (p > best_pre) { best_pre = p; best.prefill_chunk = c; }
+    }
+    if (best.prefill_chunk != 32)
+        for (int t : cand) {
+            if (t == best.prefill_threads) continue;
+            const double p = measure(model, prompt, best.decode_threads, t, best.prefill_chunk, pool).prefill_tps;
+            std::fprintf(stderr, "  prefill threads %2d (chunk %d): %7.1f tok/s\n", t, best.prefill_chunk, p);
+            if (p > best_pre) { best_pre = p; best.prefill_threads = t; }
+        }
+
+    FILE* f = std::fopen(path.c_str(), "w");
+    if (!f) throw std::runtime_error("cannot write " + path);
+    std::fprintf(f, "{\n  \"cpu\": \"%s\",\n  \"decode_threads\": %d,\n  \"prefill_threads\": %d,\n"
+                 "  \"prefill_chunk\": %d,\n  \"decode_tps\": %.2f,\n  \"prefill_tps\": %.1f\n}\n",
+                 cpu_name().c_str(), best.decode_threads, best.prefill_threads, best.prefill_chunk,
+                 sp[std::find(cand.begin(), cand.end(), best.decode_threads) - cand.begin()].decode_tps, best_pre);
+    std::fclose(f);
+    std::fprintf(stderr, "wrote %s: decode %d threads, prefill %d threads, chunk %d (%.0f s)\n", path.c_str(),
+                 best.decode_threads, best.prefill_threads, best.prefill_chunk, ms_since(t_start) / 1000.0);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
     Args a = parse(argc, argv);
-    tl::Parallel::get().init(a.threads, a.pool != "omp");
+    Tune prof;
+    const bool tuned = a.threads == 0 && a.mode != "tune" && load_tune(tune_path(a.model), prof);
+    if (tuned) tl::Parallel::get().init(prof.decode_threads, a.pool != "omp", prof.prefill_threads);
+    else tl::Parallel::get().init(a.threads, a.pool != "omp");
+    if (a.mode != "tokenize" && a.mode != "quantize" && a.mode != "tune") {
+        if (tuned)
+            std::fprintf(stderr, "[threads: %s -> decode %d, prefill %d, chunk %d]\n", tune_path(a.model).c_str(),
+                         prof.decode_threads, prof.prefill_threads, prof.prefill_chunk);
+        else
+            std::fprintf(stderr, "[threads: %d (%s)]\n", tl::Parallel::get().n,
+                         a.threads ? "--threads" : "default; no tune.json for this CPU");
+    }
     g_batch_prefill = a.prefill != "seq";
     try {
         if (a.mode == "tokenize") {
@@ -234,6 +387,11 @@ int main(int argc, char** argv) {
         tl::Model model(a.model, *kv_cache);
         tl::Tokenizer tok(a.tokenizer);
         const double load_ms = ms_since(t_load);
+        if (tuned) model.prefill_chunk = prof.prefill_chunk;
+        if (a.mode == "tune") {
+            tune(model, tok, tune_path(a.model), a.pool != "omp");
+            return 0;
+        }
         tl::Sampler sampler(a.temp, a.top_p, a.seed);
         int pos = 0;
 

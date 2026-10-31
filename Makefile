@@ -21,13 +21,14 @@ WTYPE       ?= q4
 F32_WEIGHTS := $(MODELS)/tinyllama-f32.bin
 WEIGHTS     := $(MODELS)/tinyllama-$(WTYPE).bin
 TOKENIZER   := $(MODELS)/tokenizer.bin
-ENGINE_ARGS := --model $(WEIGHTS) --tokenizer $(TOKENIZER) --threads $(THREADS)
+# run/chat use models/tune.json (from `make tune`) when present, else THREADS
+ENGINE_ARGS := --model $(WEIGHTS) --tokenizer $(TOKENIZER) $(if $(wildcard $(MODELS)/tune.json),,--threads $(THREADS))
 BENCH_ARGS  := --bin $(BIN) --model $(WEIGHTS) --tokenizer $(TOKENIZER) --threads $(THREADS) \
                -n $(N) --runs $(RUNS) --ollama-model $(OLLAMA_MODEL) --ollama-url $(OLLAMA_URL) \
                --bandwidth-bin $(BUILD)/bandwidth --ref-model $(F32_WEIGHTS) $(if $(filter 1,$(QUALITY)),--quality)
 
 .PHONY: help setup deps build debug model run chat bench bench-ollama compare bandwidth \
-        ollama-serve ollama-pull ollama-run smoke clean distclean venv rapl-perms ppl eval
+        ollama-serve ollama-pull ollama-run smoke tune clean distclean venv rapl-perms ppl eval
 
 help:
 	@echo "TinyLlama CPU inference engine"
@@ -38,6 +39,7 @@ help:
 	@echo "  make bench         benchmark this engine    (N=128 RUNS=3 THREADS=$(THREADS))"
 	@echo "  make compare       benchmark this engine vs Ollama tinyllama:1.1b"
 	@echo "  make bench-ollama  benchmark Ollama only"
+	@echo "  make tune          time thread counts + prefill chunk, write $(MODELS)/tune.json (~1 min)"
 	@echo "  make bandwidth     measure memory bandwidth (the speed ceiling)"
 	@echo "  make ppl           perplexity on bench/data/eval.txt (quality)"
 	@echo "  make eval          WikiText-2 perplexity + KL divergence vs fp32"
@@ -118,6 +120,9 @@ bench-ollama-longer:
 
 compare-longer: build model
 	@$(PY) bench/compare-longer.py $(BENCH_ARGS) --only both
+
+tune: build
+	@$(BIN) tune --model $(WEIGHTS) --tokenizer $(TOKENIZER)
 
 bandwidth: build
 	@OMP_NUM_THREADS=$(THREADS) $(BUILD)/bandwidth
