@@ -4,6 +4,9 @@
 // Threads are pinned to the fastest cores (P-cores on hybrid Intel), one per physical core
 // first, then their hyperthread siblings: unpinned, Linux mixes in E-cores and every barrier
 // waits for the slowest thread (measured: 13.5 vs 26.8 tok/s at 8 threads on an i5-13420H).
+// On hybrid CPUs one extra thread per slower (E-)core is appended. Decode dispatches use only
+// the first n (P-core) threads; prefill matmuls use all of them with dynamic chunking
+// (parallel_for_dyn) so slower cores take fewer chunks instead of stalling the barrier.
 // ponytail: fastest-cores heuristic; the auto-tuner (Priority 2) will choose the core set.
 #pragma once
 #include <algorithm>
@@ -33,7 +36,8 @@ constexpr int SPIN_PAUSE = 4000;    // busy-wait iterations before yielding the 
 constexpr int SPIN_YIELD = 20000;   // yields before sleeping on the condition variable
 
 // Logical CPUs with the highest max frequency, physical cores first, then siblings.
-inline std::vector<int> fast_cpus() {
+// slow (optional) receives the primary logical CPU of every slower physical core (E-cores).
+inline std::vector<int> fast_cpus(std::vector<int>* slow = nullptr) {
     std::vector<int> out;
 #ifdef __linux__
     struct C { int cpu; long freq; bool primary; };
@@ -53,6 +57,11 @@ inline std::vector<int> fast_cpus() {
     for (int pass = 0; pass < 2; pass++)
         for (auto& c : cs)
             if (c.freq == top && c.primary == (pass == 0)) out.push_back(c.cpu);
+    if (slow)
+        for (auto& c : cs)
+            if (c.freq < top && c.primary) slow->push_back(c.cpu);
+#else
+    (void)slow;
 #endif
     return out;
 }
@@ -71,34 +80,43 @@ inline void pin_to(int cpu) {
 class ThreadPool {
 public:
     explicit ThreadPool(int n) : n_(n < 1 ? 1 : n) {
-        const std::vector<int> cpus = fast_cpus();
+        std::vector<int> slow;
+        std::vector<int> cpus = fast_cpus(&slow);
         const bool pin = (int)cpus.size() >= n_;   // more threads than fast cores: let the OS place them
-        if (pin) pin_to(cpus[0]);
-        for (int t = 1; t < n_; t++)
+        if (pin) {   // threads [0, n) on fast cores, [n, total) one per slow core
+            cpus.resize(n_);
+            cpus.insert(cpus.end(), slow.begin(), slow.end());
+            total_ = (int)cpus.size();
+            pin_to(cpus[0]);
+        }
+        for (int t = 1; t < total_; t++)
             workers_.emplace_back([this, t, pin, cpus] { if (pin) pin_to(cpus[t]); loop(t); });
     }
     ~ThreadPool() {
         stop_ = true;
-        gen_.fetch_add(1);
+        gen_.fetch_add(1 << 8);
         { std::lock_guard<std::mutex> lk(m_); cv_.notify_all(); }
         for (auto& w : workers_) w.join();
     }
     int size() const { return n_; }
+    int total() const { return total_; }
 
-    // Runs f(tid, nthreads) on every thread (the caller is thread 0) and waits for all.
-    template <class F> void run(F&& f) {
+    // Runs f(tid, nth) on threads [0, nth) (the caller is thread 0) and waits for them.
+    // nth = size() (default): fast cores only; nth = total(): fast + slow cores.
+    template <class F> void run(F&& f, int nth = 0) {
         auto call = [](void* ctx, int tid, int nth) { (*static_cast<std::remove_reference_t<F>*>(ctx))(tid, nth); };
-        dispatch(+call, &f);
+        dispatch(+call, &f, nth > 0 ? nth : n_);
     }
 
 private:
-    void dispatch(void (*fn)(void*, int, int), void* ctx) {
+    // gen_ packs (generation << 8 | active thread count) so a worker reads both in one load.
+    void dispatch(void (*fn)(void*, int, int), void* ctx, int nth) {
         fn_ = fn; ctx_ = ctx;
         done_.store(0);
-        gen_.fetch_add(1);
+        gen_.store(((gen_.load() >> 8) + 1) << 8 | (unsigned)nth);
         if (sleepers_.load() > 0) { std::lock_guard<std::mutex> lk(m_); cv_.notify_all(); }
-        if (fn) fn(ctx, 0, n_);
-        for (int spin = 0; done_.load() < n_ - 1; spin++) {
+        if (fn) fn(ctx, 0, nth);
+        for (int spin = 0; done_.load() < nth - 1; spin++) {
             if (spin < SPIN_PAUSE) pause(); else std::this_thread::yield();
         }
     }
@@ -115,7 +133,9 @@ private:
             }
             seen = gen_.load();
             if (stop_) return;
-            fn_(ctx_, tid, n_);
+            const int nth = (int)(seen & 0xff);
+            if (tid >= nth) continue;   // not part of this dispatch (decode leaves slow cores idle)
+            fn_(ctx_, tid, nth);
             done_.fetch_add(1);
         }
     }
@@ -125,7 +145,7 @@ private:
 #endif
     }
 
-    int n_;
+    int n_, total_ = n_;
     std::vector<std::thread> workers_;
     // separate cache lines: workers poll gen_ while finishing threads write done_
     void (*fn_)(void*, int, int) = nullptr;
@@ -167,6 +187,23 @@ template <class F> void parallel_for(int count, F&& f) {
     chunk(omp_get_thread_num(), omp_get_num_threads());
 #else
     chunk(0, 1);
+#endif
+}
+
+// Hands out [0, count) in chunks of `grain` from a shared counter to every pool thread,
+// including slow cores: faster threads simply take more chunks. For compute-bound prefill.
+template <class F> void parallel_for_dyn(int count, int grain, F&& f) {
+    Parallel& P = Parallel::get();
+    std::atomic<int> next{0};
+    auto work = [&](int, int) {
+        for (int b; (b = next.fetch_add(grain)) < count;) f(b, std::min(count, b + grain));
+    };
+    if (P.pool) return P.pool->run(work, P.pool->total());
+#ifdef _OPENMP
+#pragma omp parallel
+    work(0, 0);
+#else
+    work(0, 1);
 #endif
 }
 

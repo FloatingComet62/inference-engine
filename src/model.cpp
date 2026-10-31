@@ -141,7 +141,7 @@ void Model::mm(float* out, const float* x, const Mat& m, int n_in, int n_out, in
     }
     // prefill: each weight row is unpacked once per 4 tokens and stays in L1 for all T
     auto rows = [&](auto* W) {
-        parallel_for(n_out, [&](int b, int e) {
+        parallel_for_dyn(n_out, 16, [&](int b, int e) {
             for (int i = b; i < e; i++) {
                 const auto* row = W + (size_t)i * nb;
                 int t = 0;
@@ -248,7 +248,7 @@ const float* Model::forward_batch(const int* tokens, int T, int pos0) {
         }
 
         // causal: token t (position pos0 + t) attends to positions 0..pos0 + t
-        parallel_for(T * N_HEADS, [&](int b, int e) {
+        parallel_for_dyn(T * N_HEADS, 4, [&](int b, int e) {
             for (int idx = b; idx < e; idx++) {
                 const int t = idx / N_HEADS, h = idx % N_HEADS, pos = pos0 + t;
                 const float* qh = q + (size_t)t * DIM + h * HEAD_DIM;
