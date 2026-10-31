@@ -35,7 +35,9 @@ public:
     // Runs one token at position `pos`; returns logits[VOCAB].
     const float* forward(int token, int pos) { return forward_batch(&token, 1, pos); }
 
-    // Runs n prompt tokens starting at `pos` in batches of PREFILL_CHUNK
+    int prefill_chunk = 32;   // tokens per prefill batch, 1..PREFILL_CHUNK (set by `tune`)
+
+    // Runs n prompt tokens starting at `pos` in batches of prefill_chunk
     // (matrix x matrix); returns the logits of the last token.
     const float* prefill(const int* tokens, int n, int pos);
 

@@ -189,7 +189,8 @@ const float* Model::prefill(const int* tokens, int n, int pos) {
     const int cap = (int)cache_->capacity_tokens();
     const float* logits = nullptr;
     while (i < n) {
-        int T = n - i < PREFILL_CHUNK ? n - i : PREFILL_CHUNK;
+        const int chunk = std::max(1, std::min(prefill_chunk, PREFILL_CHUNK));
+        int T = n - i < chunk ? n - i : chunk;
         if (pos + i + T > cap) T = pos + i < cap ? cap - pos - i : 1;   // never straddle a re-base
         logits = forward_batch(tokens + i, T, pos + i);
         i += T;
@@ -247,6 +248,7 @@ void Model::save_quantized(const std::string& path, WType mats, WType head) cons
 }
 
 const float* Model::forward_batch(const int* tokens, int T, int pos0) {
+    Parallel::get().phase(T > 1);   // decode and prefill may use different thread counts
     float* x = x_.data();
     float* xb = xb_.data();
     float* xb2 = xb2_.data();

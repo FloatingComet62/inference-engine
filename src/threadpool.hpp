@@ -4,7 +4,6 @@
 // Threads are pinned to the fastest cores (P-cores on hybrid Intel), one per physical core
 // first, then their hyperthread siblings: unpinned, Linux mixes in E-cores and every barrier
 // waits for the slowest thread (measured: 13.5 vs 26.8 tok/s at 8 threads on an i5-13420H).
-// ponytail: fastest-cores heuristic; the auto-tuner (Priority 2) will choose the core set.
 #pragma once
 #include <algorithm>
 #include <atomic>
@@ -89,10 +88,10 @@ class ThreadPool {
 public:
     explicit ThreadPool(int n) : n_(n < 1 ? 1 : n) {
         const std::vector<int> cpus = fast_cpus();
-        const bool pin = (int)cpus.size() >= n_;   // more threads than fast cores: let the OS place them
-        if (pin) pin_to(cpus[0]);
+        // the first threads go to the fast cores; any beyond them are left to the OS
+        if (!cpus.empty()) pin_to(cpus[0]);
         for (int t = 1; t < n_; t++)
-            workers_.emplace_back([this, t, pin, cpus] { if (pin) pin_to(cpus[t]); loop(t); });
+            workers_.emplace_back([this, t, cpus] { if (t < (int)cpus.size()) pin_to(cpus[t]); loop(t); });
     }
     ~ThreadPool() {
         stop_ = true;
@@ -102,9 +101,11 @@ public:
     }
     int size() const { return n_; }
 
-    // Runs f(tid, nthreads) on every thread (the caller is thread 0) and waits for all.
-    template <class F> void run(F&& f) {
+    // Runs f(tid, nth) on the first nth threads (the caller is thread 0) and waits for
+    // all; the other threads just acknowledge the dispatch.
+    template <class F> void run(F&& f, int nth) {
         auto call = [](void* ctx, int tid, int nth) { (*static_cast<std::remove_reference_t<F>*>(ctx))(tid, nth); };
+        nth_ = nth < 1 ? 1 : nth > n_ ? n_ : nth;
         dispatch(+call, &f);
     }
 
@@ -114,7 +115,7 @@ private:
         done_.store(0);
         gen_.fetch_add(1);
         if (sleepers_.load() > 0) { std::lock_guard<std::mutex> lk(m_); cv_.notify_all(); }
-        if (fn) fn(ctx, 0, n_);
+        if (fn) fn(ctx, 0, nth_);
         for (int spin = 0; done_.load() < n_ - 1; spin++) {
             if (spin < SPIN_PAUSE) pause(); else std::this_thread::yield();
         }
@@ -132,7 +133,7 @@ private:
             }
             seen = gen_.load();
             if (stop_) return;
-            fn_(ctx_, tid, n_);
+            if (tid < nth_) fn_(ctx_, tid, nth_);
             done_.fetch_add(1);
         }
     }
@@ -143,6 +144,7 @@ private:
     }
 
     int n_;
+    int nth_ = 1;   // threads taking part in the current dispatch
     std::vector<std::thread> workers_;
     // separate cache lines: workers poll gen_ while finishing threads write done_
     void (*fn_)(void*, int, int) = nullptr;
@@ -156,17 +158,25 @@ private:
 };
 
 // Global parallel runtime: the spin pool, or OpenMP (--pool omp) for comparison.
+// Decode (one token, memory-bound) and prefill (compute-bound) may use different thread
+// counts: the pool holds max(decode, prefill) threads and each dispatch uses `active`.
 struct Parallel {
     static Parallel& get() { static Parallel p; return p; }
-    void init(int threads, bool use_pool) {
+    void init(int threads, bool use_pool, int prefill_threads = 0) {
         n = threads > 0 ? threads : (int)std::thread::hardware_concurrency();
+        n_prefill = prefill_threads > 0 ? prefill_threads : n;
+        active = n;
         pool_on = use_pool;
-        pool.reset(use_pool ? new ThreadPool(n) : nullptr);
+        pool.reset();
+        pool.reset(use_pool ? new ThreadPool(std::max(n, n_prefill)) : nullptr);
 #ifdef _OPENMP
-        omp_set_num_threads(n);
+        omp_set_num_threads(std::max(n, n_prefill));
 #endif
     }
-    int n = 1;
+    void phase(bool prefill) { active = prefill ? n_prefill : n; }
+    int n = 1;          // decode threads
+    int n_prefill = 1;  // prefill threads
+    int active = 1;     // threads used by the next parallel_for
     bool pool_on = false;
     std::unique_ptr<ThreadPool> pool;
 };
@@ -185,9 +195,9 @@ template <class F> void parallel_for(int count, F&& f) {
         for (int b; (b = next.fetch_add(cs, std::memory_order_relaxed)) < count;)
             f(b, b + cs < count ? b + cs : count);
     };
-    if (P.pool) return P.pool->run(chunk);
+    if (P.pool) return P.pool->run(chunk, P.active);
 #ifdef _OPENMP
-#pragma omp parallel
+#pragma omp parallel num_threads(P.active)
     chunk(omp_get_thread_num(), omp_get_num_threads());
 #else
     chunk(0, 1);
