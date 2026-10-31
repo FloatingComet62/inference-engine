@@ -114,7 +114,10 @@ private:
         fn_ = fn; ctx_ = ctx;
         done_.store(0);
         gen_.store(((gen_.load() >> 8) + 1) << 8 | (unsigned)nth);
-        if (sleepers_.load() > 0) { std::lock_guard<std::mutex> lk(m_); cv_.notify_all(); }
+        if (sleepers_.load() > 0 || (nth > n_ && parked_.load() > 0)) {
+            std::lock_guard<std::mutex> lk(m_);
+            cv_.notify_all();
+        }
         if (fn) fn(ctx, 0, nth);
         for (int spin = 0; done_.load() < nth - 1; spin++) {
             if (spin < SPIN_PAUSE) pause(); else std::this_thread::yield();
@@ -134,7 +137,13 @@ private:
             seen = gen_.load();
             if (stop_) return;
             const int nth = (int)(seen & 0xff);
-            if (tid >= nth) continue;   // not part of this dispatch (decode leaves slow cores idle)
+            if (tid >= nth) {   // slow-core thread during decode: sleep until a wide dispatch, so
+                std::unique_lock<std::mutex> lk(m_);   // it neither spins nor steals P-core power
+                parked_++;
+                cv_.wait(lk, [&] { return stop_ || (int)(gen_.load() & 0xff) > tid; });
+                parked_--;
+                continue;   // seen stays stale, so the loop picks up the waking dispatch at once
+            }
             fn_(ctx_, tid, nth);
             done_.fetch_add(1);
         }
@@ -153,6 +162,7 @@ private:
     alignas(64) std::atomic<unsigned> gen_{0};
     alignas(64) std::atomic<int> done_{0};
     alignas(64) std::atomic<int> sleepers_{0};
+    std::atomic<int> parked_{0};   // slow-core threads waiting for a prefill dispatch
     std::atomic<bool> stop_{false};
     std::mutex m_;
     std::condition_variable cv_;
