@@ -46,6 +46,7 @@ struct Args {
     std::string prompt = "Hello! Who are you?";
     std::string system = "You are a helpful AI assistant.";
     std::string messages;
+    std::string embed = "f32";     // quantize: embedding table f32 | q8 (q8 = smaller web model)
     float repeat_penalty = 1.0f;
     std::vector<std::string> stops;   // run/chat: end the reply when the output contains one   // 1 = off (benchmarks stay greedy-exact); chat bridge uses 1.1  // run: whole conversation file (overrides -p/--system)
     int n = 256;
@@ -79,6 +80,7 @@ struct Args {
         "  --system TEXT       system prompt\n"
         "  --stop TEXT         end the reply when TEXT appears (repeatable; e.g. \"<|user|>\")\n"
         "  --repeat-penalty P  penalise the last 64 sampled tokens (1 = off; Ollama uses 1.1)\n"
+        "  --embed f32|q8      quantize: embedding table format (q8: ~190 MB smaller)\n"
         "  --messages FILE     run: full conversation, records 'role<US>content' separated by <RS>\n"
         "                      (ASCII 0x1f / 0x1e); roles system|user|assistant (tools/openai_server.py)\n"
         "  -n N                max new tokens (default 256)\n"
@@ -123,6 +125,7 @@ Args parse(int argc, char** argv) {
         else if (k == "-p" || k == "--prompt") a.prompt = val();
         else if (k == "--system") a.system = val();
         else if (k == "--messages") a.messages = val();
+        else if (k == "--embed") a.embed = val();
         else if (k == "--stop") a.stops.push_back(val());
         else if (k == "--repeat-penalty") a.repeat_penalty = std::strtof(val().c_str(), nullptr);
         else if (k == "-n") a.n = std::atoi(val().c_str());
@@ -358,7 +361,7 @@ int main(int argc, char** argv) {
                 src.set_calibration(nullptr);
                 std::fprintf(stderr, "calibrated on %d tokens\n", n);
             }
-            src.save_quantized(a.out, a.wtype == "q8" ? tl::WType::Q8 : tl::WType::Q4, tl::WType::Q8,
+            src.save_quantized(a.out, a.wtype == "q8" ? tl::WType::Q8 : tl::WType::Q4, tl::WType::Q8, a.embed == "q8" ? tl::WType::Q8 : tl::WType::F32,
                                a.wtype == "q4a" ? &act : nullptr);
             std::fprintf(stderr, "wrote %s\n", a.out.c_str());
             return 0;

@@ -41,10 +41,17 @@ Model::Model(const std::string& path, KVCache& cache, bool kv_q8) : kv_q8_(kv_q8
     close(fd);
     if (map_ == MAP_FAILED) { map_ = nullptr; throw std::runtime_error("mmap failed"); }
     madvise(map_, file_size_, MADV_WILLNEED);
+    init(static_cast<const char*>(map_), file_size_);
+}
 
-    const char* base = static_cast<const char*>(map_);
+Model::Model(const void* data, size_t size, KVCache& cache, bool kv_q8) : kv_q8_(kv_q8), cache_(&cache) {
+    init(static_cast<const char*>(data), size);
+}
+
+void Model::init(const char* base, size_t size) {
+    file_size_ = size;
     if (file_size_ < HEADER_BYTES || std::memcmp(base, "TLM1", 4) != 0)
-        throw std::runtime_error("not a TLM1 weight file: " + path);
+        throw std::runtime_error("not a TLM1 weight file");
     int32_t h[8];
     std::memcpy(h, base + 4, sizeof(h));
     const int version = h[0];
@@ -73,7 +80,10 @@ Model::Model(const std::string& path, KVCache& cache, bool kv_q8) : kv_q8_(kv_q8
         m.w = take_bytes(row_bytes(m.t, n_in) * n_out);
         return m;
     };
-    w_.embed = take((size_t)VOCAB * DIM);
+    // embedding type sits after the layer matrices and lm_head; 0 (fp32) in older files
+    const WType embed_t = version == 1 ? WType::F32 : (WType)types[N_LAYERS * 7 + 1];
+    w_.embed.t = embed_t;
+    w_.embed.w = take_bytes(row_bytes(embed_t, DIM) * VOCAB);
     for (auto& L : w_.layers) {
         L.attn_norm = take(DIM);
         L.wq        = mat(DIM, DIM);
@@ -128,7 +138,8 @@ int Model::use_cached_prefix(const int* tokens, int n) {
 }
 
 size_t Model::bytes_per_token() const {
-    return file_size_ - HEADER_BYTES - (size_t)VOCAB * DIM * sizeof(float) + DIM * sizeof(float);
+    const size_t row = row_bytes(w_.embed.t, DIM);
+    return file_size_ - HEADER_BYTES - row * VOCAB + row;
 }
 
 // prefill register tile: 2 rows x 4 tokens measured best (2x4, 3x4, 4x4 within noise; 4x2 slower)
@@ -222,6 +233,16 @@ void Model::mm_residual(float* x, const float* in, const Mat& m, int n_in, int T
     });
 }
 
+void Model::embed_row(float* out, int token) const {
+    if (w_.embed.t == WType::Q8) {
+        const BlockQ8* b = static_cast<const BlockQ8*>(w_.embed.w) + (size_t)token * (DIM / QK);
+        for (int i = 0; i < DIM / QK; i++)
+            for (int j = 0; j < QK; j++) out[i * QK + j] = (float)b[i].d * b[i].qs[j];
+        return;
+    }
+    std::memcpy(out, static_cast<const float*>(w_.embed.w) + (size_t)token * DIM, DIM * sizeof(float));
+}
+
 const float* Model::prefill(const int* tokens, int n, int pos) {
     // Prompt tokens already cached for this sequence are skipped entirely; the last
     // one is always run because its logits are needed.
@@ -238,7 +259,7 @@ const float* Model::prefill(const int* tokens, int n, int pos) {
     return logits;
 }
 
-void Model::save_quantized(const std::string& path, WType mats, WType head,
+void Model::save_quantized(const std::string& path, WType mats, WType head, WType embed,
                            const std::map<const void*, std::vector<double>>* act_ms) const {
     std::ofstream f(path, std::ios::binary);
     if (!f) throw std::runtime_error("cannot write " + path);
@@ -249,6 +270,7 @@ void Model::save_quantized(const std::string& path, WType mats, WType head,
     int8_t* types = reinterpret_cast<int8_t*>(hdr + 4 + sizeof(sizes));
     for (int i = 0; i < N_LAYERS * 7; i++) types[i] = (int8_t)mats;
     types[N_LAYERS * 7] = (int8_t)head;
+    types[N_LAYERS * 7 + 1] = (int8_t)embed;
     f.write(hdr, sizeof(hdr));
 
     auto put = [&](const void* p, size_t n) {
@@ -278,7 +300,7 @@ void Model::save_quantized(const std::string& path, WType mats, WType head,
         }
         put(buf.data(), buf.size());
     };
-    put(w_.embed, (size_t)VOCAB * DIM * sizeof(float));
+    put_mat(w_.embed, VOCAB, DIM, embed);
     for (const auto& L : w_.layers) {
         put(L.attn_norm, DIM * sizeof(float));
         put_mat(L.wq, DIM, DIM, mats);
@@ -315,7 +337,7 @@ const float* Model::forward_batch(const int* tokens, int T, int pos0, bool all_l
     else if (pos0 < work_valid_) work_valid_ = pos0;
 
     for (int t = 0; t < T; t++)
-        std::memcpy(x + (size_t)t * DIM, w_.embed + (size_t)tokens[t] * DIM, DIM * sizeof(float));
+        embed_row(x + (size_t)t * DIM, tokens[t]);
 
     int n_ctx = 0;   // slots the newest token attends to
     for (int l = 0; l < N_LAYERS; l++) {

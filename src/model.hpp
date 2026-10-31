@@ -18,7 +18,7 @@ struct LayerWeights {
 };
 
 struct Weights {
-    const float* embed;            // [VOCAB][DIM]
+    Mat embed;                     // [VOCAB][DIM], fp32 or Q8 (one row read per token)
     LayerWeights layers[N_LAYERS];
     const float* final_norm;       // [DIM]
     Mat lm_head;                   // [VOCAB][DIM]
@@ -30,6 +30,8 @@ public:
     // A new Model always starts a fresh sequence (the cache may keep others).
     // kv_q8: keep the attention working copy as int8 (+ one fp32 scale per head row)
     Model(const std::string& path, KVCache& cache, bool kv_q8 = false);
+    // Same, from a weight file already in memory (the browser build); `data` must outlive the Model.
+    Model(const void* data, size_t size, KVCache& cache, bool kv_q8 = false);
     ~Model();
     Model(const Model&) = delete;
     Model& operator=(const Model&) = delete;
@@ -57,14 +59,16 @@ public:
 
     // Writes this (fp32) model as a version-2 file: matrices as `mats`, output head as `head`.
     // With `act_ms` (from calibrate()), Q4 matrices use the activation-weighted scale search.
-    void save_quantized(const std::string& path, WType mats, WType head,
+    void save_quantized(const std::string& path, WType mats, WType head, WType embed,
                         const std::map<const void*, std::vector<double>>* act_ms = nullptr) const;
     // Calibration: while set, quant_act() accumulates per-input-channel sum of x^2 (and the token
     // count in the extra last element) for each matrix it multiplies, keyed by weight pointer.
     void set_calibration(std::map<const void*, std::vector<double>>* acc) { calib_ = acc; }
 
 private:
-    void* map_ = nullptr;
+    void init(const char* base, size_t size);   // parse the weight file at base
+    void embed_row(float* out, int token) const;   // dequantise one embedding row
+    void* map_ = nullptr;                        // mmap'd file (nullptr when loaded from memory)
     size_t file_size_ = 0;
     Weights w_{};
 
