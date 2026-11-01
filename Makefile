@@ -151,10 +151,14 @@ serve: build model
 # installs its dependencies (several GB) into uv's cache. Chats are kept in WEBUI_DATA.
 WEBUI_DATA ?= $(HOME)/.open-webui
 
+# IRREGS theme: Open WebUI rebuilds its static folder at start-up, so tools/webui/{custom.css,loader.js}
+# are copied in once the server answers (index.html loads both; light theme, blue accents).
 webui:
-	@mkdir -p $(WEBUI_DATA)
-	@echo "Open WebUI: http://localhost:$(WEBUI_PORT)  (also run: make serve, make ollama-serve)"
-	UV_TORCH_BACKEND=cpu DATA_DIR=$(WEBUI_DATA) WEBUI_AUTH=False \
+	@mkdir -p $(WEBUI_DATA)/static
+	@echo "IRREGS chat (Open WebUI): http://localhost:$(WEBUI_PORT)  (also run: make serve, make ollama-serve)"
+	@( until curl -s -m 1 -o /dev/null localhost:$(WEBUI_PORT); do sleep 1; done; \
+	   cp tools/webui/custom.css tools/webui/loader.js $(WEBUI_DATA)/static/ ) &
+	UV_TORCH_BACKEND=cpu DATA_DIR=$(WEBUI_DATA) STATIC_DIR=$(WEBUI_DATA)/static WEBUI_AUTH=False WEBUI_NAME=IRREGS \
 	    OLLAMA_BASE_URL=http://127.0.0.1:11434 \
 	    OPENAI_API_BASE_URL=http://127.0.0.1:$(API_PORT)/v1 OPENAI_API_KEY=none \
 	    uvx --python 3.11 open-webui@latest serve --host 127.0.0.1 --port $(WEBUI_PORT)

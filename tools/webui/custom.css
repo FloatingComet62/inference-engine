@@ -1,0 +1,74 @@
+/* IRREGS theme for Open WebUI (served as /static/custom.css; see `make webui`).
+   Light only: the grey scale Open WebUI is built on is re-tinted toward blue, and the
+   accents (send button, links, selection) use one strong blue. */
+:root {
+  --irregs-blue: #2a78d6;
+  --irregs-blue-dark: #1c5cab;
+  --irregs-blue-soft: #e8f1fc;
+  --color-gray-50:  oklch(98.4% 0.008 250);
+  --color-gray-100: oklch(95.6% 0.016 250);
+  --color-gray-200: oklch(92% 0.022 250);
+  --color-gray-300: oklch(86% 0.028 250);
+  --color-gray-400: oklch(74% 0.035 250);
+  --color-gray-500: oklch(62% 0.04 250);
+  --color-gray-600: oklch(50% 0.045 252);
+  --color-gray-700: oklch(40% 0.05 254);
+  --color-gray-800: oklch(31% 0.05 256);
+  --color-gray-850: oklch(26% 0.05 258);
+  --color-gray-900: oklch(21% 0.045 260);
+  --color-gray-950: oklch(17% 0.04 262);
+  color-scheme: light;
+}
+
+html, body {
+  background: linear-gradient(180deg, #eaf2fd 0%, #f7faff 38%, #ffffff 100%) fixed !important;
+}
+
+/* Sidebar strip: pale blue */
+#sidebar, nav, aside { background-color: #f1f6fe !important; }
+
+/* Primary round buttons (send / voice) are black by default: make them IRREGS blue */
+#send-message-button:not(:disabled),
+button.bg-black, button.bg-gray-900, button.bg-gray-850 {
+  background: var(--irregs-blue) !important;
+  color: #fff !important;
+}
+#send-message-button:not(:disabled):hover,
+button.bg-black:hover, button.bg-gray-900:hover { background: var(--irregs-blue-dark) !important; }
+
+a { color: var(--irregs-blue); }
+::selection { background: #cde2fb; }
+
+/* Message box: white card with a blue edge */
+#chat-input, #message-input-container {
+  border-color: #b7d3f6 !important;
+}
+#chat-input:focus-within, #message-input-container:focus-within {
+  box-shadow: 0 0 0 3px #cde2fb !important;
+}
+
+/* IRREGS wordmark, top centre */
+body::before {
+  content: "IRREGS";
+  position: fixed;
+  top: 14px;
+  left: 50%;
+  transform: translateX(-50%);
+  font: 800 15px/1 ui-sans-serif, system-ui, sans-serif;
+  letter-spacing: 0.42em;
+  color: var(--irregs-blue);
+  pointer-events: none;
+  z-index: 50;
+}
+body::after {
+  content: "private AI on your own CPU";
+  position: fixed;
+  top: 36px;
+  left: 50%;
+  transform: translateX(-50%);
+  font: 500 11px/1 ui-sans-serif, system-ui, sans-serif;
+  letter-spacing: 0.08em;
+  color: oklch(55% 0.05 250);
+  pointer-events: none;
+  z-index: 50;
+}
